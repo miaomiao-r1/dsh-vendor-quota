@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Vendor quota summary",
+    "description": "Sums every account's remaining credits per vendor inside the model selector's root menu. Open the model dropdown in the composer; the Vendor credits panel sits under the Model and Effort cells: one line per vendor with its total remaining credits, the number of accounts behind that total, and an expiring-soon figure when that vendor has credits running out. Refresh in the panel's header rereads immediately; it also reads once when the menu opens and every 45 seconds afterward, skipping while the page is hidden. Values come only from the connector plugins already running in this profile — Trae from pool.accounts[].credits, CodeArts from remain under creditsByAccount, WorkBuddy and Qoder from their own account-credit endpoints — with no vendor upstream request and no stored credential. A vendor that is signed out or not installed loses its line, and the panel does not render at all when nothing is readable. It fills one slot entry in the host menu, pinned after the Model and Effort cells rather than beside a provider heading, and reports remaining credits only: no money conversion and no estimate of remaining requests."
+  }
+}

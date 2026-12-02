@@ -1,0 +1,366 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-vendor-quota',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+
+    /** Locale namespace owned by this plugin. */
+    const NS = 'vendorQuota';
+
+    const ZH = {
+      title: '厂商额度',
+      accounts: '{n} 账号',
+      expiring: '即将过期 {n}',
+      refresh: '刷新',
+      loading: '读取额度…',
+      error: '额度读取失败',
+      failed: '{n} 个厂商读取失败',
+    };
+    const EN = {
+      title: 'Vendor credits',
+      accounts: '{n} accounts',
+      expiring: 'expiring {n}',
+      refresh: 'Refresh',
+      loading: 'Reading credits…',
+      error: 'Credits unavailable',
+      failed: '{n} vendors failed',
+    };
+
+    /**
+     * One vendor row: the label it takes in the menu, and the HTTP read that yields
+     * its per-account balances. Every read is an endpoint the connector plugin in
+     * this profile already serves for its own panel, so nothing here contacts a
+     * vendor upstream and no credential is stored or read.
+     */
+    const VENDORS = [
+      { key: 'trae-cn', name: 'Trae', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=cn&detail=fast') },
+      { key: 'trae-ai', name: 'Trae Global', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=ai&detail=fast') },
+      { key: 'codearts', name: 'CodeArts', read: codeartsOf },
+      {
+        key: 'workbuddy-cn',
+        name: 'WorkBuddy',
+        read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=cn'),
+      },
+      {
+        key: 'workbuddy-global',
+        name: 'WorkBuddy Global',
+        read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=global'),
+      },
+      { key: 'qoder-global', name: 'Qoder', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=global') },
+      { key: 'qoder-cn', name: 'Qoder CN', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=cn') },
+    ];
+
+    /** Coerce a wire number, treating anything else as an absent balance. */
+    function num(value) {
+      return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    }
+
+    /** Same-origin JSON read; a non-2xx answer makes that vendor a reported failure. */
+    async function getJson(url) {
+      const response = await fetch(url, { headers: { accept: 'application/json' } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return await response.json();
+    }
+
+    /**
+     * Read one connector's pool report. A connector that is signed out, not
+     * installed, or serving another region answers without a pool, which yields no
+     * rows and therefore no line in the panel.
+     */
+    async function poolOf(url) {
+      const body = await getJson(url);
+      const accounts = body?.pool?.accounts;
+      if (!Array.isArray(accounts)) return [];
+      return accounts.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
+    }
+
+    /** CodeArts keeps its per-account balances under `creditsByAccount[].credits`. */
+    async function codeartsOf() {
+      const body = await getJson('/api/codearts/status');
+      const rows = Array.isArray(body?.creditsByAccount) ? body.creditsByAccount : [];
+      return rows.map(row => {
+        const total = row?.credits?.credits?.total;
+        return { credits: num(total?.remain), expiring: num(total?.expiring) };
+      });
+    }
+
+    /**
+     * WorkBuddy's own account list: `{ accounts: [{ credits, expiringSoon }] }`.
+     * This is the one endpoint that answers a balance for every account in a
+     * region — the panel-shaped `usage` report omits `credits` on some of them.
+     */
+    async function accountCreditsOf(url) {
+      const body = await getJson(url);
+      const rows = Array.isArray(body?.accounts) ? body.accounts : [];
+      return rows.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
+    }
+
+    /** Qoder answers a bare array of per-account rows. */
+    async function arrayCreditsOf(url) {
+      const body = await getJson(url);
+      const rows = Array.isArray(body) ? body : Array.isArray(body?.accounts) ? body.accounts : [];
+      return rows.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
+    }
+
+    /**
+     * Aggregate one vendor's accounts. An account whose balance cannot be read still
+     * counts as an account — that is what makes a total look smaller than expected —
+     * but it never contributes a number, so the row can say how many of them it read.
+     */
+    function summarize(rows) {
+      if (!Array.isArray(rows) || rows.length === 0) return undefined;
+      let credits = 0;
+      let expiring = 0;
+      let read = 0;
+      for (const row of rows) {
+        if (row?.credits === undefined) continue;
+        read += 1;
+        credits += row.credits;
+        if (row.expiring !== undefined) expiring += row.expiring;
+      }
+      if (read === 0) return undefined;
+      return { credits, expiring, accounts: rows.length, read };
+    }
+
+    /** One readable amount: at most two decimals, thousands grouped, no trailing zeros. */
+    function formatCredits(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+      const rounded = Math.round(value * 100) / 100;
+      return rounded.toLocaleString('en-US', {
+        minimumFractionDigits: Number.isInteger(rounded) ? 0 : 2,
+        maximumFractionDigits: 2,
+      });
+    }
+
+    /** Fill `{n}`-style placeholders without a locale-runtime dependency. */
+    function fill(template, values) {
+      return String(template).replace(/\{(\w+)\}/g, (match, key) =>
+        Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : match);
+    }
+
+    /** Active UI language, read from the locale service and falling back to the document. */
+    function languageOf(ctx) {
+      let id;
+      try {
+        const snapshot = ctx.get('locale')?.getLocale?.();
+        id = snapshot?.id ?? snapshot?.locale;
+      } catch { /* the service answered nothing usable; fall through */ }
+      if (typeof id !== 'string' || id === '') {
+        id = typeof document === 'undefined' ? '' : document.documentElement.lang;
+      }
+      return /^zh/i.test(String(id)) ? 'zh' : 'en';
+    }
+
+    const CSS = `
+.dsh-vq{display:flex;flex-direction:column;gap:2px;margin:2px 0 4px;padding:6px 7px 7px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);box-sizing:border-box;min-width:0}
+.dsh-vq-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 1px 2px}
+.dsh-vq-title{font-size:11px;line-height:16px;font-weight:600;color:var(--dsw-alias-label-secondary);letter-spacing:.02em}
+.dsh-vq-refresh{border:none;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;line-height:16px;padding:0 2px;border-radius:4px;cursor:pointer}
+.dsh-vq-refresh:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+.dsh-vq-refresh:disabled{opacity:.5;cursor:default}
+.dsh-vq-row{display:flex;align-items:baseline;gap:8px;min-width:0;padding:1px}
+.dsh-vq-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
+.dsh-vq-count{flex:0 0 auto;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.dsh-vq-expiring{flex:0 0 auto;font-size:10px;line-height:14px;color:var(--dsw-alias-state-warn-primary);font-variant-numeric:tabular-nums}
+.dsh-vq-amount{flex:0 0 auto;font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
+.dsh-vq-note{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.dsh-vq-note-error{color:var(--dsw-alias-state-error-primary)}
+`;
+
+    /* ---------- the shared snapshot ---------- */
+    /**
+     * The host unmounts this slot entry every time the model menu closes, so anything
+     * kept in the component is gone by the next click and every open would start from
+     * a loading line while all seven vendors are read again. The last good round
+     * therefore lives at module scope, with a copy in storage so a reload starts warm.
+     */
+    const CACHE_KEY = 'dsh-vendor-quota:snapshot';
+    /** A snapshot younger than this paints without touching the network at all. */
+    const CACHE_TTL = 30000;
+    let snapshot;
+    /** The round already running, shared by a prefetch and a menu opening behind it. */
+    let inflight;
+
+    /** Read the stored snapshot. Anything unreadable or hand-edited is simply absent. */
+    function restore() {
+      try {
+        const raw = window.localStorage?.getItem?.(CACHE_KEY);
+        if (typeof raw !== 'string') return undefined;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed?.rows)) return undefined;
+        const rows = parsed.rows.filter(row => typeof row?.name === 'string' && num(row?.credits) !== undefined);
+        if (rows.length === 0) return undefined;
+        return { rows, failed: num(parsed.failed) ?? 0, at: num(parsed.at) ?? 0 };
+      } catch {
+        return undefined;
+      }
+    }
+
+    /** Store a snapshot; a storage that refuses (private mode, quota) is not fatal. */
+    function remember(next) {
+      try {
+        window.localStorage?.setItem?.(CACHE_KEY, JSON.stringify(next));
+      } catch { /* the memory copy still serves this page */ }
+    }
+
+    /**
+     * One read round for every vendor. Concurrent callers join the round already in
+     * flight, so warming the cache at activation and opening the menu a moment later
+     * costs one set of requests instead of two.
+     */
+    function readAll() {
+      if (inflight !== undefined) return inflight;
+      const settle = (next, error) => {
+        inflight = undefined;
+        if (error !== undefined) throw error;
+        return next;
+      };
+      inflight = Promise.allSettled(VENDORS.map(async vendor => {
+        const summary = summarize(await vendor.read());
+        return { name: vendor.name, summary };
+      })).then(results => {
+        const rows = [];
+        let failed = 0;
+        results.forEach(result => {
+          if (result.status === 'rejected') {
+            failed += 1;
+            return;
+          }
+          if (result.value.summary !== undefined) rows.push({ name: result.value.name, ...result.value.summary });
+        });
+        rows.sort((a, b) => b.credits - a.credits);
+        snapshot = { rows, failed, at: Date.now() };
+        remember(snapshot);
+        return snapshot;
+      }).then(next => settle(next, undefined), error => settle(undefined, error));
+      return inflight;
+    }
+
+    /** First paint: the warm snapshot when there is one, otherwise the loading line. */
+    function seedState() {
+      if (snapshot === undefined) snapshot = restore();
+      if (snapshot === undefined) return { status: 'loading', rows: [], failed: 0 };
+      return { status: 'ready', rows: snapshot.rows, failed: snapshot.failed };
+    }
+
+    /**
+     * The readout itself. It paints whatever the shared snapshot already holds — with
+     * no loading line in front of the user — and re-reads behind it: on mount only
+     * when the snapshot has gone stale, on Refresh, and every 45 seconds while the
+     * page is visible.
+     */
+    function VendorQuota(props) {
+      const copy = languageOf(props.ctx) === 'zh' ? ZH : EN;
+      const [state, setState] = React.useState(seedState);
+      const [busy, setBusy] = React.useState(false);
+      const [round, setRound] = React.useState(0);
+
+      React.useEffect(() => {
+        let live = true;
+        // Numbers from the last few seconds are already on screen; reopening the menu
+        // is not a reason to re-read seven endpoints.
+        if (round === 0 && snapshot !== undefined && Date.now() - snapshot.at < CACHE_TTL) {
+          return () => { live = false; };
+        }
+        setBusy(true);
+        readAll().then(next => {
+          if (!live) return;
+          setBusy(false);
+          setState({ status: 'ready', rows: next.rows, failed: next.failed });
+        }, () => {
+          if (!live) return;
+          setBusy(false);
+        });
+        return () => { live = false; };
+      }, [round]);
+
+      React.useEffect(() => {
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          setRound(value => value + 1);
+        }, 45000);
+        return () => { clearInterval(timer); };
+      }, []);
+
+      const { rows } = state;
+      if (state.status === 'loading' && rows.length === 0) {
+        return h('div', { className: 'dsh-vq', role: 'group', 'aria-label': copy.title },
+          h('div', { className: 'dsh-vq-note' }, copy.loading));
+      }
+      // Nothing readable and nothing failed: this profile has no connector this
+      // readout understands, so the menu shows no empty box at all.
+      if (rows.length === 0 && state.failed === 0) return null;
+
+      return h('div', { className: 'dsh-vq', role: 'group', 'aria-label': copy.title },
+        h('div', { className: 'dsh-vq-head' },
+          h('span', { className: 'dsh-vq-title' }, copy.title),
+          h('button', {
+            type: 'button',
+            className: 'dsh-vq-refresh',
+            disabled: busy,
+            onClick: () => { setRound(value => value + 1); },
+          }, copy.refresh)),
+        rows.length === 0
+          ? h('div', { className: 'dsh-vq-note dsh-vq-note-error' }, copy.error)
+          : rows.map(row => h('div', { className: 'dsh-vq-row', key: row.name },
+            h('span', { className: 'dsh-vq-name', title: row.name }, row.name),
+            h('span', { className: 'dsh-vq-count' },
+              fill(copy.accounts, { n: row.read === row.accounts ? row.accounts : `${row.read}/${row.accounts}` })),
+            row.expiring > 0
+              ? h('span', { className: 'dsh-vq-expiring' }, fill(copy.expiring, { n: formatCredits(row.expiring) }))
+              : null,
+            h('span', { className: 'dsh-vq-amount' }, formatCredits(row.credits)))),
+        state.failed > 0 ? h('div', { className: 'dsh-vq-note' }, fill(copy.failed, { n: state.failed })) : null);
+    }
+
+    /** One panel per plugin lifetime; the ctx stays reachable for locale and theme lookups. */
+    function VendorQuotaEntry(props) {
+      return h(VendorQuota, { ctx: props.ctx });
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        // Dictionaries belong to the locale service; without it, the copy above is
+        // still complete, so this stays a no-op rather than an activation failure.
+        ctx.effect(() => {
+          const locale = ctx.get('locale');
+          if (typeof locale?.register !== 'function') return () => {};
+          return locale.register(NS, { zh: ZH, en: EN });
+        }, 'dsh-vendor-quota: dictionaries');
+
+        // Warm the readout at activation. The menu mounts this entry fresh on every
+        // open and a cold round takes seconds, so the first numbers are fetched here
+        // rather than in front of the user.
+        ctx.effect(() => {
+          readAll().catch(() => {});
+          return () => {};
+        }, 'dsh-vendor-quota: prefetch');
+
+        // Stylesheet inserted once for the document and removed with this client run.
+        if (typeof document !== 'undefined' && document.querySelector('style[data-plugin-css="dsh-vendor-quota"]') === null) {
+          const tag = document.createElement('style');
+          tag.dataset.plugin = 'dsh-vendor-quota';
+          tag.dataset.pluginCss = 'dsh-vendor-quota';
+          tag.textContent = CSS;
+          document.head.appendChild(tag);
+          ctx.effect(() => () => { tag.remove(); }, 'dsh-vendor-quota: stylesheet');
+        }
+
+        // Rendered in the model menu's root pane, after the Model and Effort cells,
+        // so the figures sit beside the provider-grouped list they describe without
+        // taking over the host's own selector.
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'dsh-vendor-quota',
+          order: -10,
+          // Read per projection so the label follows the active language without
+          // re-registering the slot when the user switches locales.
+          label: () => (languageOf(ctx) === 'zh' ? ZH.title : EN.title),
+        }, function Entry() {
+          return h(VendorQuotaEntry, { ctx });
+        }));
+      },
+    };
+  },
+});

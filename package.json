@@ -1,0 +1,63 @@
+{
+  "name": "dsh-vendor-quota",
+  "version": "1.0.0",
+  "description": "Read-only vendor credits panel for DeepSeek Harness (DSH): sums every account's remaining credits per vendor inside the model selector menu.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "miaomiao-r1",
+    "url": "https://github.com/miaomiao-r1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miaomiao-r1/dsh-vendor-quota.git"
+  },
+  "bugs": {
+    "url": "https://github.com/miaomiao-r1/dsh-vendor-quota/issues"
+  },
+  "homepage": "https://github.com/miaomiao-r1/dsh-vendor-quota#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "cordis",
+    "credits",
+    "quota",
+    "plugin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "README.zh.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node dev/vq-test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# 厂商额度汇总：Host 半是空插件，渲染与读取都在 Client 半。
+- insert:
+    - id: dsh-vendor-quota
+      name: dsh-vendor-quota

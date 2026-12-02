@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Install (no dependencies expected)
+        run: npm install --ignore-scripts --no-audit --no-fund || true
+      - name: Run offline harness
+        run: npm test
+      - name: Sanity-check the manifest
+        run: node -e "const p=require('./package.json'); for (const k of ['name','version','description','license','repository','bugs','homepage']) if(!p[k]) process.exit(1); console.log('manifest ok:', p.name, p.version)"
+
+  verify-fixtures-sanitized:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No real account identifiers in fixtures
+        run: |
+          ! grep -rEn "hid_[a-z0-9_]+|[0-9]{11}(@|\*\*\*)|@qq\.com|@gmail\.com" dev/fixtures/ \
+            || { echo "::error::real-looking identifiers found in fixtures"; exit 1; }
