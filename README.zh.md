@@ -1,7 +1,6 @@
 # dsh-vendor-quota（厂商额度汇总）
 
 [![CI](https://github.com/miaomiao-r1/dsh-vendor-quota/actions/workflows/ci.yml/badge.svg)](https://github.com/miaomiao-r1/dsh-vendor-quota/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/dsh-vendor-quota)](https://www.npmjs.com/package/dsh-vendor-quota)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 在模型选择下拉的根菜单里加一块只读的额度面板：每个厂商一行，显示该厂商**所有账号剩余积分之和**、参与汇总的账号数，以及即将过期的积分。
@@ -12,11 +11,11 @@
 
 ## 它出现在哪里
 
-打开输入框左侧的模型下拉，根菜单中「模型」「推理强度」两行之后、「启用智能体团队协作」之前。这一段用官方插槽 `conversation.input.model.options` 注册，不接管宿主的模型选择器：搜索、键盘导航、推理强度、勾选标记仍然由宿主负责，DSH 升级后这块面板最坏情况是不显示，而不会让模型切不了。
+打开输入框左侧的模型下拉，根菜单中「模型」「推理强度」两行之后、「启用智能体团队协作」之前。这一段用官方插槽 `conversation.input.model.options` 注册，不接管宿主的模型选择器：搜索、键盘导航、推理强度、勾选标记仍然由宿主负责。DSH 升级后如果移动或移除该插槽，面板可能不再显示；模型选择器本身的控件仍由宿主实现。
 
 ## 数字从哪来
 
-只读本机已经运行的连接器插件自己提供的 HTTP 接口，不直接访问厂商上游，也不新增任何凭据：
+只读本机已经运行的连接器插件自己提供的 HTTP 接口，不直接访问厂商上游，不新增任何凭据，也不修改厂商或账号数据。唯一的本地持久化是下文「隐私」说明的额度快照：
 
 | 显示名 | 数据源 | 取哪个字段 |
 | --- | --- | --- |
@@ -46,13 +45,11 @@ plugin_manager({ action: "install_bundle", target: "<本仓库路径>/dsh-vendor
 
 本地目录安装是符号链接：改这里的代码，重启应用即生效，无需重装。
 
-**方式 B —— npm**：
+**方式 B —— GitHub**：
 
+```bash
+dsh plugin add https://github.com/miaomiao-r1/dsh-vendor-quota
 ```
-npm install dsh-vendor-quota
-```
-
-然后在插件管理器中把 "Add plugin" 指向安装后的包目录。
 
 ## 刷新
 
@@ -69,7 +66,7 @@ npm install dsh-vendor-quota
 ## 已知限制
 
 - 这一块是宿主菜单里的一个插槽条目，位置固定在「模型 / 推理强度」两行之后，无法插到这两行之上，也无法把额度写进厂商分组标题右侧——那个位置由宿主组件自己渲染，没有插槽。
-- CodeArts 的 `/api/codearts/status` 一次回答约 13 KB、耗时约 1 秒，比其他厂商慢；面板不等待它，先读到的行先显示。
+- CodeArts 的 `/api/codearts/status` 一次回答约 13 KB、耗时约 1 秒，比其他厂商慢；每轮读取会等所有厂商请求结束后才统一更新各行，因此较慢的 CodeArts 响应会延迟整轮更新。
 - 只汇总「剩余积分」，不做积分到金额的换算，也不预估还能跑多少次请求。
 - 按厂商合并，不区分账号是否已被隔离（quarantined）、是否已过期：只要接口还报余额，就计入合计。
 
