@@ -1,7 +1,6 @@
 # dsh-vendor-quota
 
 [![CI](https://github.com/miaomiao-r1/dsh-vendor-quota/actions/workflows/ci.yml/badge.svg)](https://github.com/miaomiao-r1/dsh-vendor-quota/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/dsh-vendor-quota)](https://www.npmjs.com/package/dsh-vendor-quota)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A read-only **vendor credits panel** for [DeepSeek Harness](https://github.com/deepseek-ai) (DSH): one line per vendor showing the sum of every account's remaining credits, how many accounts that total covers, and the credits expiring soon — right inside the model selector menu. Any plugin can add its own vendor row at runtime through the `ctx.vendorQuota` registration service; the four built-in adapters are only the starting set.
@@ -12,11 +11,11 @@ A read-only **vendor credits panel** for [DeepSeek Harness](https://github.com/d
 
 ## Where it appears
 
-Open the model dropdown in the composer. In its root pane the **Vendor credits** panel sits after the **Model** and **Effort** cells and before the **Agent Teams** switch. It registers through the official `conversation.input.model.options` slot and does not take over the host's selector: search, keyboard navigation, reasoning effort and check marks stay the host's. If a future DSH release moves that slot, the worst case is a panel that stops drawing — never a model selector that cannot switch.
+Open the model dropdown in the composer. In its root pane the **Vendor credits** panel sits after the **Model** and **Effort** cells and before the **Agent Teams** switch. It registers through the official `conversation.input.model.options` slot and does not take over the host's selector: search, keyboard navigation, reasoning effort and check marks stay the host's. If a future DSH release moves or removes that slot, the panel may stop drawing; the selector's own controls remain implemented by the host.
 
 ## Where the numbers come from
 
-Every data source is one entry in a declarative registry (`{ id, label, read() }`). The four connectors this panel was born with ship as built-in entries; any other plugin registers its own through the open service and its row appears with zero changes here. The panel reads only the HTTP endpoints the already-running connector plugins serve **for their own panels**. No vendor upstream is contacted, no credential is stored, nothing is written anywhere.
+Every data source is one entry in a declarative registry (`{ id, label, read() }`). The four connectors this panel was born with ship as built-in entries; any other plugin registers its own through the open service and its row appears with zero changes here. The panel reads only the HTTP endpoints the already-running connector plugins serve **for their own panels**. No vendor upstream is contacted and no credential is stored; the plugin does not modify vendor or account data. Its only local persistence is the credits snapshot described under **Privacy**.
 
 ### Adding your own source (for plugin authors)
 
@@ -75,13 +74,11 @@ plugin_manager({ action: "install_bundle", target: "<path-to>/dsh-vendor-quota" 
 
 Local directory installs are symlinks: edit the code here, restart the app, no reinstall needed.
 
-**Option B — from npm.**
+**Option B — from GitHub.**
 
+```bash
+dsh plugin add https://github.com/miaomiao-r1/dsh-vendor-quota
 ```
-npm install dsh-vendor-quota
-```
-
-Then point the Plugin Manager's "Add plugin" at the installed package directory, or use your profile's bundle flow.
 
 ## Refresh behavior
 
@@ -98,7 +95,7 @@ The host unmounts this slot entry every time the menu closes, so the snapshot li
 ## Known limitations
 
 - The panel is one slot entry in the host menu, pinned after the Model and Effort cells. It cannot be placed above them, and it cannot put a figure beside a provider heading: that heading is drawn by the host component and exposes no slot.
-- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. The panel does not wait for it; rows appear as reads land.
+- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. Each read round waits for all vendor requests to settle before updating the rows, so a slow CodeArts response delays the whole round.
 - Remaining credits only: no conversion to money and no estimate of how many requests remain.
 - Totals merge across accounts regardless of quarantine or expiry state — any account whose balance the endpoint still reports is counted.
 

@@ -4,11 +4,11 @@ A read-only credits panel inside the model selector's root menu: one line per ve
 
 ## Where it appears
 
-Open the model dropdown in the composer. In its root pane the Vendor credits panel sits after the Model and Effort cells and before the Agent Teams switch. It registers through the official `conversation.input.model.options` slot and does not take over the host's selector: search, keyboard navigation, reasoning effort and check marks stay the host's. If a future release moves that slot, the worst case is a panel that stops drawing — never a model selector that cannot switch.
+Open the model dropdown in the composer. In its root pane the Vendor credits panel sits after the Model and Effort cells and before the Agent Teams switch. It registers through the official `conversation.input.model.options` slot and does not take over the host's selector: search, keyboard navigation, reasoning effort and check marks stay the host's. If a future release moves or removes that slot, the panel may stop drawing; the selector's own controls remain implemented by the host.
 
 ## Where the numbers come from
 
-It reads only the HTTP endpoints the already-running connector plugins serve for their own panels. No vendor upstream is contacted and no new credential is stored.
+It reads only the HTTP endpoints the already-running connector plugins serve for their own panels. No vendor upstream is contacted and no new credential is stored; the plugin does not modify vendor or account data. Its only local persistence is the credits snapshot in `localStorage`.
 
 | Label | Source | Field |
 | --- | --- | --- |
@@ -35,6 +35,6 @@ The host unmounts this slot entry every time the menu closes, so the snapshot li
 ## Known limitations
 
 - The panel is one slot entry in the host menu, pinned after the Model and Effort cells. It cannot be placed above them, and it cannot put a figure beside a provider heading: that heading is drawn by the host component and exposes no slot.
-- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. The panel does not wait for it; rows appear as reads land.
+- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. Each read round waits for all vendor requests to settle before updating the rows, so a slow CodeArts response delays the whole round.
 - Remaining credits only: no conversion to money and no estimate of how many requests remain.
 - Totals merge across accounts regardless of quarantine or expiry state — any account whose balance the endpoint still reports is counted.
