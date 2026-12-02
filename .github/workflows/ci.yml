@@ -31,5 +31,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: No real account identifiers in fixtures
         run: |
-          ! grep -rEn "hid_[a-z0-9_]+|[0-9]{11}(@|\*\*\*)|@qq\.com|@gmail\.com" dev/fixtures/ \
-            || { echo "::error::real-looking identifiers found in fixtures"; exit 1; }
+          if grep -rEn "hid_[a-z0-9_]+|[0-9]{11}(@|\*\*\*)|@qq\.com|@gmail\.com" dev/fixtures/; then
+            echo "::error::real-looking identifiers found in fixtures"
+            exit 1
+          elif [ "$?" -gt 1 ]; then
+            echo "::error::failed to scan fixtures"
+            exit 1
+          fi
