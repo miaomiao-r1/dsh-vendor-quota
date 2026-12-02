@@ -188,12 +188,22 @@ async function scenario(mode, lang) {
   vm.runInContext(fs.readFileSync(CLIENT, 'utf8'), sandbox)
 
   const loaded = registrations.find(entry => entry.factory !== undefined)
+  // A minimal cordis Service base; ctx.plugin(instance) records it so the
+  // third-party registration scenario can exercise the real registration path.
+  class Service {
+    constructor(context, name) { this.ctx = context; this.name = name }
+  }
+  const services = []
   const mod = loaded.factory(name => {
     if (name === 'react') return React
     if (name === 'react/jsx-runtime') return { jsx: createElement, jsxs: createElement }
+    if (name === '@deepseek-ai/cordis') return { Service }
     throw new Error(`unexpected require: ${name}`)
   })
+  const basePlugin = ctx.plugin
+  ctx.plugin = instance => { services.push({ name: instance.name, instance }) }
   mod.apply(ctx)
+  ctx.plugin = basePlugin
   const entry = registrations.find(item => item.options?.id === 'dsh-vendor-quota')
   if (entry === undefined) throw new Error('no registration')
 
@@ -217,6 +227,8 @@ async function scenario(mode, lang) {
     id: loaded.moduleId,
     inject: mod.inject,
     options: entry.options,
+    services,
+    entryComponent: entry.component,
   }
 }
 
@@ -251,6 +263,28 @@ check('omits the signed-out Trae Global', !real.text.includes('Trae Global'), re
 const english = await scenario('real', 'en-US')
 console.log('rendered (en)  :', english.text)
 check('english copy', english.text.includes('Vendor credits') && english.text.includes('2 accounts'), english.text)
+
+/* ---------- third-party registration ----------
+ * The generic-panel contract: a plugin that registers its own source through the
+ * service gets a row without this panel shipping an adapter for it.
+ */
+const external = await scenario('real', 'zh-CN')
+const service = external.services?.find(s => s.name === 'vendorQuota')?.instance
+check('exposes a vendorQuota service', service !== undefined, JSON.stringify(external.services?.map(s => s.name)))
+check('built-in sources are registered', service?.list?.().length === 7, String(service?.list?.().length))
+
+if (service !== undefined) {
+  // A connector the panel was never taught: its own read shape, its own label.
+  const off = service.register({ id: 'third-party', label: '三方厂商', read: async () => [{ credits: 123.4 }, { credits: 5 }] })
+  instances.clear()
+  const third = await settle({ type: external.entryComponent, props: {} })
+  const flatThird = text(third).replace(/\s+/gu, ' ').trim()
+  console.log('rendered 3rd  :', flatThird)
+  check('a registered third-party source renders its row', flatThird.includes('三方厂商') && flatThird.includes('128.4'), flatThird)
+  off()
+} else {
+  check('a registered third-party source renders its row', false, 'no service')
+}
 
 const empty = await scenario('empty', 'zh-CN')
 console.log('rendered empty :', JSON.stringify(empty.text))

@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/dsh-vendor-quota)](https://www.npmjs.com/package/dsh-vendor-quota)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-在模型选择下拉的根菜单里加一块只读的额度面板：每个厂商一行，显示该厂商**所有账号剩余积分之和**、参与汇总的账号数，以及即将过期的积分。
+在模型选择下拉的根菜单里加一块只读的额度面板：每个厂商一行，显示该厂商**所有账号剩余积分之和**、参与汇总的账号数，以及即将过期的积分。任何插件都可以在运行时通过 `ctx.vendorQuota` 注册服务添加自己的厂商行——内置的四家适配器只是起点。
 
 [English README](README.md)
 
@@ -16,7 +16,30 @@
 
 ## 数字从哪来
 
-只读本机已经运行的连接器插件自己提供的 HTTP 接口，不直接访问厂商上游，也不新增任何凭据：
+每个数据源是声明式注册表中的一条（`{ id, label, read() }`）。面板出生时自带的四家连接器作为内置条目；其他插件通过开放服务注册自己的数据源，零改动即可显示。只读本机已经运行的连接器插件自己提供的 HTTP 接口，不直接访问厂商上游，也不新增任何凭据。
+
+### 添加自己的数据源（插件作者）
+
+在你插件的 client 半：
+
+```js
+// ctx.vendorQuota —— 由 dsh-vendor-quota 提供
+const off = ctx.vendorQuota.register({
+  id: 'my-vendor',            // 唯一；重复 id 会替换旧条目
+  label: '我的厂商',            // 显示为该行的名称
+  read: async () => [          // 每账号一行
+    { credits: 12.5, expiring: 1.5 },
+    { credits: 3 },
+  ],
+})
+// off() 取消注册
+```
+
+`read()` 被拒时该源计入失败（页脚会数它）；读不到 `credits` 的行计为账号但不计入总额。激活之后的注册会在下一次刷新（菜单打开超过 30 秒阈值、45 秒自动刷新或点刷新按钮）生效。
+
+### 不覆盖的范围
+
+DeepSeek 官方账户通道和自配通道（自定义 API key、网关）：DSH 宿主没有通过任何本插件可读的 API 暴露它们的余额，因此不显示。
 
 | 显示名 | 数据源 | 取哪个字段 |
 | --- | --- | --- |

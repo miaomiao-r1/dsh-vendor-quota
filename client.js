@@ -26,29 +26,18 @@ window.__ModuleLoader__.load({
       failed: '{n} vendors failed',
     };
 
-    /**
-     * One vendor row: the label it takes in the menu, and the HTTP read that yields
-     * its per-account balances. Every read is an endpoint the connector plugin in
-     * this profile already serves for its own panel, so nothing here contacts a
-     * vendor upstream and no credential is stored or read.
+    /* ---------- the source registry ----------
+     * Every data source is one declarative entry: an id, the label it takes in the
+     * menu, and a read() that resolves per-account rows { credits?, expiring? }.
+     * The four connectors this panel was born with ship as built-in entries; any
+     * other plugin adds its own through ctx.vendorQuota.register(), so a new
+     * connector needs zero changes here.
      */
-    const VENDORS = [
-      { key: 'trae-cn', name: 'Trae', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=cn&detail=fast') },
-      { key: 'trae-ai', name: 'Trae Global', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=ai&detail=fast') },
-      { key: 'codearts', name: 'CodeArts', read: codeartsOf },
-      {
-        key: 'workbuddy-cn',
-        name: 'WorkBuddy',
-        read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=cn'),
-      },
-      {
-        key: 'workbuddy-global',
-        name: 'WorkBuddy Global',
-        read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=global'),
-      },
-      { key: 'qoder-global', name: 'Qoder', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=global') },
-      { key: 'qoder-cn', name: 'Qoder CN', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=cn') },
-    ];
+    const registry = new Map();
+    /** Bumped whenever registry membership changes, so rounds notice it. */
+    let generation = 0;
+    /** Generation the last completed round read; a mismatch forces a fresh round. */
+    let lastRoundGeneration = -1;
 
     /** Coerce a wire number, treating anything else as an absent balance. */
     function num(value) {
@@ -58,15 +47,13 @@ window.__ModuleLoader__.load({
     /** Same-origin JSON read; a non-2xx answer makes that vendor a reported failure. */
     async function getJson(url) {
       const response = await fetch(url, { headers: { accept: 'application/json' } });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw new Error('HTTP ' + response.status);
       return await response.json();
     }
 
-    /**
-     * Read one connector's pool report. A connector that is signed out, not
-     * installed, or serving another region answers without a pool, which yields no
-     * rows and therefore no line in the panel.
-     */
+    /* ---- read shapes shared by the built-in adapters ---- */
+
+    /** Trae's pool report; a signed-out or absent connector answers without a pool. */
     async function poolOf(url) {
       const body = await getJson(url);
       const accounts = body?.pool?.accounts;
@@ -84,11 +71,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /**
-     * WorkBuddy's own account list: `{ accounts: [{ credits, expiringSoon }] }`.
-     * This is the one endpoint that answers a balance for every account in a
-     * region — the panel-shaped `usage` report omits `credits` on some of them.
-     */
+    /** WorkBuddy's account-credits report: { accounts: [{ credits, expiringSoon }] }. */
     async function accountCreditsOf(url) {
       const body = await getJson(url);
       const rows = Array.isArray(body?.accounts) ? body.accounts : [];
@@ -101,6 +84,57 @@ window.__ModuleLoader__.load({
       const rows = Array.isArray(body) ? body : Array.isArray(body?.accounts) ? body.accounts : [];
       return rows.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
     }
+
+    /** Built-in adapters for the connectors this panel understands out of the box. */
+    const BUILT_INS = [
+      { id: 'trae-cn', label: 'Trae', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=cn&detail=fast') },
+      { id: 'trae-ai', label: 'Trae Global', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=ai&detail=fast') },
+      { id: 'codearts', label: 'CodeArts', read: codeartsOf },
+      { id: 'workbuddy-cn', label: 'WorkBuddy', read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=cn') },
+      { id: 'workbuddy-global', label: 'WorkBuddy Global', read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=global') },
+      { id: 'qoder-global', label: 'Qoder', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=global') },
+      { id: 'qoder-cn', label: 'Qoder CN', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=cn') },
+    ];
+
+    /**
+     * Add one source. Shape: { id, label, read() }; reusing an id replaces the
+     * entry, so a connector can re-register after sign-in. Invalid entries are
+     * ignored rather than thrown, so a bad registration never breaks the panel.
+     * @returns an unregister function.
+     */
+    function addSource(entry) {
+      if (entry === null || typeof entry !== 'object') return () => {};
+      const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : undefined;
+      if (id === undefined) return () => {};
+      const source = {
+        id,
+        label: typeof entry.label === 'string' && entry.label !== '' ? entry.label : id,
+        read: typeof entry.read === 'function' ? entry.read : undefined,
+      };
+      if (source.read === undefined) return () => {};
+      registry.set(id, source);
+      generation += 1;
+      return () => {
+        if (registry.get(id) !== source) return;
+        registry.delete(id);
+        generation += 1;
+      };
+    }
+
+    for (const entry of BUILT_INS) addSource(entry);
+
+    /* ---------- the open registration service ----------
+     * ctx.vendorQuota is the service other plugins register credit sources
+     * through. Rounds read whatever the registry holds when they start, so a
+     * registration made after activation joins the next refresh (menu open past
+     * the cache TTL, the 45s tick, or the Refresh button).
+     */
+    const vendorQuotaApi = {
+      /** Register one credit source; returns an unregister function. */
+      register: addSource,
+      /** Snapshot of the source ids registered right now (diagnostics, tests). */
+      list: () => [...registry.keys()],
+    };
 
     /**
      * Aggregate one vendor's accounts. An account whose balance cannot be read still
@@ -132,7 +166,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /** Fill `{n}`-style placeholders without a locale-runtime dependency. */
+    /** Fill {n}-style placeholders without a locale-runtime dependency. */
     function fill(template, values) {
       return String(template).replace(/\{(\w+)\}/g, (match, key) =>
         Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : match);
@@ -171,8 +205,8 @@ window.__ModuleLoader__.load({
     /**
      * The host unmounts this slot entry every time the model menu closes, so anything
      * kept in the component is gone by the next click and every open would start from
-     * a loading line while all seven vendors are read again. The last good round
-     * therefore lives at module scope, with a copy in storage so a reload starts warm.
+     * a loading line while every source is read again. The last good round therefore
+     * lives at module scope, with a copy in storage so a reload starts warm.
      */
     const CACHE_KEY = 'dsh-vendor-quota:snapshot';
     /** A snapshot younger than this paints without touching the network at all. */
@@ -204,20 +238,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * One read round for every vendor. Concurrent callers join the round already in
-     * flight, so warming the cache at activation and opening the menu a moment later
-     * costs one set of requests instead of two.
+     * One read round over every registered source. Concurrent callers join the round
+     * already in flight, so warming the cache at activation and opening the menu a
+     * moment later costs one set of requests instead of two.
      */
     function readAll() {
       if (inflight !== undefined) return inflight;
+      const roundGeneration = generation;
+      const sources = [...registry.values()];
       const settle = (next, error) => {
         inflight = undefined;
         if (error !== undefined) throw error;
         return next;
       };
-      inflight = Promise.allSettled(VENDORS.map(async vendor => {
-        const summary = summarize(await vendor.read());
-        return { name: vendor.name, summary };
+      inflight = Promise.allSettled(sources.map(async source => {
+        const summary = summarize(await source.read());
+        return { id: source.id, name: source.label, summary };
       })).then(results => {
         const rows = [];
         let failed = 0;
@@ -226,10 +262,11 @@ window.__ModuleLoader__.load({
             failed += 1;
             return;
           }
-          if (result.value.summary !== undefined) rows.push({ name: result.value.name, ...result.value.summary });
+          if (result.value.summary !== undefined) rows.push({ id: result.value.id, name: result.value.name, ...result.value.summary });
         });
         rows.sort((a, b) => b.credits - a.credits);
         snapshot = { rows, failed, at: Date.now() };
+        lastRoundGeneration = roundGeneration;
         remember(snapshot);
         return snapshot;
       }).then(next => settle(next, undefined), error => settle(undefined, error));
@@ -243,11 +280,18 @@ window.__ModuleLoader__.load({
       return { status: 'ready', rows: snapshot.rows, failed: snapshot.failed };
     }
 
+    /** The snapshot is stale when it aged past the TTL or the registry changed since its round. */
+    function snapshotIsStale() {
+      if (snapshot === undefined) return true;
+      if (generation !== lastRoundGeneration) return true;
+      return Date.now() - snapshot.at >= CACHE_TTL;
+    }
+
     /**
      * The readout itself. It paints whatever the shared snapshot already holds — with
-     * no loading line in front of the user — and re-reads behind it: on mount only
-     * when the snapshot has gone stale, on Refresh, and every 45 seconds while the
-     * page is visible.
+     * no loading line in front of the user — and re-reads behind it: on mount only when
+     * the snapshot has gone stale, on Refresh, and every 45 seconds while the page is
+     * visible.
      */
     function VendorQuota(props) {
       const copy = languageOf(props.ctx) === 'zh' ? ZH : EN;
@@ -258,8 +302,8 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         let live = true;
         // Numbers from the last few seconds are already on screen; reopening the menu
-        // is not a reason to re-read seven endpoints.
-        if (round === 0 && snapshot !== undefined && Date.now() - snapshot.at < CACHE_TTL) {
+        // is not a reason to re-read every endpoint.
+        if (round === 0 && !snapshotIsStale()) {
           return () => { live = false; };
         }
         setBusy(true);
@@ -287,8 +331,8 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'dsh-vq', role: 'group', 'aria-label': copy.title },
           h('div', { className: 'dsh-vq-note' }, copy.loading));
       }
-      // Nothing readable and nothing failed: this profile has no connector this
-      // readout understands, so the menu shows no empty box at all.
+      // Nothing readable and nothing failed: no source this readout understands is
+      // installed, so the menu shows no empty box at all.
       if (rows.length === 0 && state.failed === 0) return null;
 
       return h('div', { className: 'dsh-vq', role: 'group', 'aria-label': copy.title },
@@ -302,10 +346,10 @@ window.__ModuleLoader__.load({
           }, copy.refresh)),
         rows.length === 0
           ? h('div', { className: 'dsh-vq-note dsh-vq-note-error' }, copy.error)
-          : rows.map(row => h('div', { className: 'dsh-vq-row', key: row.name },
+          : rows.map(row => h('div', { className: 'dsh-vq-row', key: row.id ?? row.name },
             h('span', { className: 'dsh-vq-name', title: row.name }, row.name),
             h('span', { className: 'dsh-vq-count' },
-              fill(copy.accounts, { n: row.read === row.accounts ? row.accounts : `${row.read}/${row.accounts}` })),
+              fill(copy.accounts, { n: row.read === row.accounts ? row.accounts : row.read + '/' + row.accounts })),
             row.expiring > 0
               ? h('span', { className: 'dsh-vq-expiring' }, fill(copy.expiring, { n: formatCredits(row.expiring) }))
               : null,
@@ -328,6 +372,32 @@ window.__ModuleLoader__.load({
           if (typeof locale?.register !== 'function') return () => {};
           return locale.register(NS, { zh: ZH, en: EN });
         }, 'dsh-vendor-quota: dictionaries');
+
+        // The open registration face. Preferred route: a real cordis Service under
+        // ctx.vendorQuota, so other plugins reach it the standard way. Where the
+        // cordis Service base is not requireable (offline harness, unusual host),
+        // fall back to exposing the same api object directly on the context.
+        ctx.effect(() => {
+          try {
+            const { Service } = require('@deepseek-ai/cordis');
+            class VendorQuotaService extends Service {
+              constructor(context) {
+                super(context, 'vendorQuota');
+              }
+              register(entry) {
+                return addSource(entry);
+              }
+              list() {
+                return [...registry.keys()];
+              }
+            }
+            ctx.plugin(new VendorQuotaService(ctx));
+            return () => {};
+          } catch {
+            ctx.vendorQuota = vendorQuotaApi;
+            return () => { delete ctx.vendorQuota; };
+          }
+        }, 'dsh-vendor-quota: registration service');
 
         // Warm the readout at activation. The menu mounts this entry fresh on every
         // open and a cold round takes seconds, so the first numbers are fetched here

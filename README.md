@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/dsh-vendor-quota)](https://www.npmjs.com/package/dsh-vendor-quota)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A read-only **vendor credits panel** for [DeepSeek Harness](https://github.com/deepseek-ai) (DSH): one line per vendor showing the sum of every account's remaining credits, how many accounts that total covers, and the credits expiring soon — right inside the model selector menu.
+A read-only **vendor credits panel** for [DeepSeek Harness](https://github.com/deepseek-ai) (DSH): one line per vendor showing the sum of every account's remaining credits, how many accounts that total covers, and the credits expiring soon — right inside the model selector menu. Any plugin can add its own vendor row at runtime through the `ctx.vendorQuota` registration service; the four built-in adapters are only the starting set.
 
 [中文说明](README.zh.md)
 
@@ -16,7 +16,30 @@ Open the model dropdown in the composer. In its root pane the **Vendor credits**
 
 ## Where the numbers come from
 
-It reads only the HTTP endpoints the already-running connector plugins serve **for their own panels**. No vendor upstream is contacted, no credential is stored, nothing is written anywhere.
+Every data source is one entry in a declarative registry (`{ id, label, read() }`). The four connectors this panel was born with ship as built-in entries; any other plugin registers its own through the open service and its row appears with zero changes here. The panel reads only the HTTP endpoints the already-running connector plugins serve **for their own panels**. No vendor upstream is contacted, no credential is stored, nothing is written anywhere.
+
+### Adding your own source (for plugin authors)
+
+In your plugin's client half:
+
+```js
+// ctx.vendorQuota — provided by dsh-vendor-quota
+const off = ctx.vendorQuota.register({
+  id: 'my-vendor',            // unique; re-registering an id replaces it
+  label: 'My Vendor',         // shown as the row name
+  read: async () => [         // per-account rows
+    { credits: 12.5, expiring: 1.5 },
+    { credits: 3 },
+  ],
+})
+// off() unregisters
+```
+
+A `read()` rejection marks that source as failed (the footer counts it); rows without a readable `credits` count as accounts but contribute nothing to the total. Registrations made after activation join the next refresh (menu open past the 30 s threshold, the 45 s tick, or the Refresh button).
+
+### Not covered
+
+DeepSeek's own account channels and self-configured channels (custom API keys, gateways): the DSH host does not expose their balances through any API this panel can read, so no line appears for them.
 
 | Label | Source | Field |
 | --- | --- | --- |
