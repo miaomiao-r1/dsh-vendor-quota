@@ -10,7 +10,7 @@ Thanks for your interest in improving this plugin!
 
 ## Ground rules
 
-1. `npm test` must pass. The harness is offline; never make it hit the network.
+1. `npm test` and `npm run test:cordis` must pass. The harness is offline; never make it hit the network. `test:cordis` loads the client half into a real cordis `Context` (devDependency) and checks the service lifecycle; it skips with a note when cordis is not installed.
 2. Fixtures under `dev/fixtures/` are synthetic. Real captured payloads must be sanitized (emails → `user-n`, ids → `acct-x`, local paths removed) before committing.
 3. No new credentials, no vendor-upstream requests, no writes outside `localStorage`.
 4. UI uses the host theme tokens (`--dsw-alias-*`) only; no literal colors except artwork, no host Client packages imported as modules.
