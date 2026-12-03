@@ -17,10 +17,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
-      - name: Install (no dependencies expected)
-        run: npm install --ignore-scripts --no-audit --no-fund || true
+      # cordis is a devDependency: the integration check below loads the client
+      # half into a real Context. A failed install must fail the job, not be hidden.
+      - name: Install dev dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
       - name: Run offline harness
         run: npm test
+      - name: Run cordis integration check
+        run: npm run test:cordis
       - name: Sanity-check the manifest
         run: node -e "const p=require('./package.json'); for (const k of ['name','version','description','license','repository','bugs','homepage']) if(!p[k]) process.exit(1); console.log('manifest ok:', p.name, p.version)"
 
