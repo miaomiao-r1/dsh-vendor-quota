@@ -1,8 +1,14 @@
 /**
  * Offline harness for the vendor-quota client module. Stubs the module loader,
- * React (hooks included) and fetch, renders the registered slot entry's whole
- * tree until it settles, and prints the text the menu would show. Hostile
- * payloads go through the same code to prove the panel degrades, not throws.
+ * React (hooks included), fetch and the cordis context surface, renders the
+ * registered slot entry's whole tree until it settles, and prints the text the
+ * menu would show. Hostile payloads go through the same code to prove the panel
+ * degrades, not throws.
+ *
+ * The ctx stub follows the cordis contract the plugin actually uses: a service is
+ * published with ctx.provide(name, value) and read with ctx.get(name), effects
+ * return their disposer, and nothing is published by assigning a property. That
+ * is what makes the registration checks below meaningful.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,6 +19,7 @@ import vm from 'node:vm'
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 const DIR = path.resolve(process.argv[2] ?? path.join(HERE, '..'))
 const CLIENT = path.join(DIR, 'client.js')
+const SOURCE = fs.readFileSync(CLIENT, 'utf8')
 
 /* ---------- tiny React with hooks ---------- */
 // Hook slots are keyed by COMPONENT IDENTITY, not by element object: every render
@@ -85,6 +92,20 @@ function text(node) {
   return node.children.map(text).join('')
 }
 
+/** Depth-first search over an expanded tree. */
+function find(node, predicate) {
+  if (node === null || node === undefined || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = find(child, predicate)
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  if (predicate(node)) return node
+  return find(node.children ?? [], predicate)
+}
+
 /** One render pass: expand the tree, then run every effect this pass produced. */
 async function pass(host) {
   dirty = false
@@ -97,7 +118,7 @@ async function pass(host) {
     node.children.forEach(walk)
   }
   walk(tree)
-  if (process.env.VQ_DEBUG) console.log('pass: effects', queue.length,'dirty',dirty)
+  if (process.env.VQ_DEBUG) console.log('pass: effects', queue.length, 'dirty', dirty)
   for (const fn of queue) fn()
   await new Promise(resolve => setTimeout(resolve, 30))
   return { tree, changed: dirty }
@@ -139,31 +160,87 @@ function payloads(mode) {
   return base
 }
 
-/* ---------- one scenario ---------- */
-async function scenario(mode, lang) {
-  const registrations = []
-  const fetched = []
-  const table = payloads(mode)
-
-  const fetchStub = async (url) => {
-    fetched.push(url)
-    const body = table[url]
-    if (body === undefined) return { ok: false, status: 404, json: async () => null }
-    return { ok: true, status: 200, json: async () => body }
-  }
-
+/* ---------- the cordis-shaped ctx ---------- */
+/**
+ * A context that behaves like the real one for everything this plugin touches:
+ * a service store behind provide/get, effects that own their disposer, and no
+ * writable service property. The services argument seeds the store with the
+ * host's own services (slots, locale).
+ */
+function makeCtx(lang, registrations) {
+  const store = new Map()
+  const effects = []
   const ctx = {
-    get: name => (name === 'locale' ? { register: () => () => {}, getLocale: () => ({ id: lang }) } : undefined),
-    effect: (fn) => { fn(); return () => {} },
+    get: name => store.get(name),
+    has: name => store.has(name),
+    provide(name, value) {
+      if (store.has(name)) throw new Error('service already provided: ' + name)
+      store.set(name, value)
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        if (store.get(name) === value) store.delete(name)
+      }
+    },
+    effect(fn, label) {
+      const dispose = fn()
+      effects.push({ label, dispose })
+      return dispose
+    },
     slots: {
       inject: (key, cb) => { registrations.push({ key }); cb() },
       register: (options, component) => { registrations.push({ options, component }); return () => {} },
     },
+    locale: { register: () => () => {}, getLocale: () => ({ id: lang }) },
     logger: { warn() {}, error() {} },
+    /** Unload this plugin: run every effect disposer, newest first, like cordis does. */
+    dispose() {
+      for (const entry of effects.reverse()) {
+        if (typeof entry.dispose === 'function') entry.dispose()
+      }
+    },
   }
+  return ctx
+}
+
+/* ---------- one scenario ---------- */
+/**
+ * mode: real | empty | hostile | hang-first
+ * hang-first: the first CodeArts request never answers (until aborted), every later
+ * request answers normally — the regression case for an unbounded read.
+ */
+async function scenario(mode, lang) {
+  const registrations = []
+  const fetched = []
+  const aborted = []
+  const table = payloads(mode === 'hang-first' ? 'real' : mode)
+  let codeartsCalls = 0
+
+  const fetchStub = (url, options) => {
+    fetched.push(url)
+    const signal = options?.signal
+    if (mode === 'hang-first' && url === '/api/codearts/status' && codeartsCalls++ === 0) {
+      return new Promise((resolve, reject) => {
+        const onAbort = () => { aborted.push(url); reject(new Error('aborted')) }
+        if (signal === undefined) return
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort)
+        // Deliberately never resolves on its own.
+      })
+    }
+    const body = table[url]
+    if (body === undefined) return Promise.resolve({ ok: false, status: 404, json: async () => null })
+    return Promise.resolve({ ok: true, status: 200, json: async () => body })
+  }
+
+  const ctx = makeCtx(lang, registrations)
 
   // In-memory storage so the module-scope snapshot's persist/restore path is exercised.
   const stored = new Map()
+  // Timers inside the sandbox: the 45 s tick never fires, and a long read deadline
+  // fires almost immediately so a hung connector is observable without an 8 s run.
+  const sandboxSetTimeout = (fn, ms) => setTimeout(fn, ms >= 1000 ? 1 : ms)
   const sandbox = {
     window: {
       __ModuleLoader__: { load: ({ id, factory }) => { registrations.push({ moduleId: id, factory }) } },
@@ -174,36 +251,30 @@ async function scenario(mode, lang) {
     },
     document: {
       documentElement: { lang },
+      visibilityState: 'visible',
       querySelector: () => null,
       createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
       head: { appendChild() {} },
     },
     fetch: fetchStub,
+    AbortController,
     console,
+    setTimeout: sandboxSetTimeout,
+    clearTimeout,
     setInterval: () => 0,
     clearInterval: () => {},
     Promise,
   }
   vm.createContext(sandbox)
-  vm.runInContext(fs.readFileSync(CLIENT, 'utf8'), sandbox)
+  vm.runInContext(SOURCE, sandbox)
 
   const loaded = registrations.find(entry => entry.factory !== undefined)
-  // A minimal cordis Service base; ctx.plugin(instance) records it so the
-  // third-party registration scenario can exercise the real registration path.
-  class Service {
-    constructor(context, name) { this.ctx = context; this.name = name }
-  }
-  const services = []
   const mod = loaded.factory(name => {
     if (name === 'react') return React
     if (name === 'react/jsx-runtime') return { jsx: createElement, jsxs: createElement }
-    if (name === '@deepseek-ai/cordis') return { Service }
-    throw new Error(`unexpected require: ${name}`)
+    throw new Error('unexpected require: ' + name)
   })
-  const basePlugin = ctx.plugin
-  ctx.plugin = instance => { services.push({ name: instance.name, instance }) }
   mod.apply(ctx)
-  ctx.plugin = basePlugin
   const entry = registrations.find(item => item.options?.id === 'dsh-vendor-quota')
   if (entry === undefined) throw new Error('no registration')
 
@@ -218,23 +289,30 @@ async function scenario(mode, lang) {
   instances.clear()
   const reopened = await settle(host)
   return {
+    ctx,
+    mod,
     text: flat,
+    tree,
     empty: flat === '',
     fetched: fetched.length,
+    // Live array: the retry below reads it after this scenario returned.
+    fetchedList: fetched,
     firstOpen,
+    aborted,
     reopened: text(reopened).replace(/\s+/gu, ' ').trim(),
+    // Tree of the current (post-reopen) mount, whose hook slots are the live ones.
+    reopenedTree: reopened,
     stored: String(stored.get('dsh-vendor-quota:snapshot') ?? ''),
     id: loaded.moduleId,
     inject: mod.inject,
     options: entry.options,
-    services,
     entryComponent: entry.component,
   }
 }
 
 const failures = []
 const check = (label, condition, detail) => {
-  if (!condition) failures.push(`${label}${detail === undefined ? '' : ` — ${detail}`}`)
+  if (!condition) failures.push(label + (detail === undefined ? '' : ' — ' + detail))
 }
 
 const real = await scenario('real', 'zh-CN')
@@ -264,26 +342,61 @@ const english = await scenario('real', 'en-US')
 console.log('rendered (en)  :', english.text)
 check('english copy', english.text.includes('Vendor credits') && english.text.includes('2 accounts'), english.text)
 
-/* ---------- third-party registration ----------
- * The generic-panel contract: a plugin that registers its own source through the
- * service gets a row without this panel shipping an adapter for it.
+/* ---------- the registration service ----------
+ * The generic-panel contract: the panel publishes a real cordis service, a plugin
+ * that injects it registers its own source, and unloading the panel withdraws both
+ * the service and the row it produced.
  */
-const external = await scenario('real', 'zh-CN')
-const service = external.services?.find(s => s.name === 'vendorQuota')?.instance
-check('exposes a vendorQuota service', service !== undefined, JSON.stringify(external.services?.map(s => s.name)))
+const service = real.ctx.get('vendorQuota')
+check('publishes the vendorQuota service through ctx.provide', service !== undefined, typeof service)
+check('the service is registered with ctx.provide, not by assignment', SOURCE.includes("ctx.provide('vendorQuota'"), 'client.js must register with ctx.provide')
+check('the panel never calls ctx.plugin', !SOURCE.includes('ctx.plugin('), 'a second plugin would own the service')
 check('built-in sources are registered', service?.list?.().length === 7, String(service?.list?.().length))
 
 if (service !== undefined) {
   // A connector the panel was never taught: its own read shape, its own label.
   const off = service.register({ id: 'third-party', label: '三方厂商', read: async () => [{ credits: 123.4 }, { credits: 5 }] })
+  check('register returns an unregister function', typeof off === 'function', typeof off)
   instances.clear()
-  const third = await settle({ type: external.entryComponent, props: {} })
+  const third = await settle({ type: real.entryComponent, props: {} })
   const flatThird = text(third).replace(/\s+/gu, ' ').trim()
-  console.log('rendered 3rd  :', flatThird)
+  console.log('rendered 3rd   :', flatThird)
   check('a registered third-party source renders its row', flatThird.includes('三方厂商') && flatThird.includes('128.4'), flatThird)
   off()
-} else {
-  check('a registered third-party source renders its row', false, 'no service')
+  check('unregistering removes the id', !service.list().includes('third-party'), JSON.stringify(service.list()))
+}
+
+/* ---------- unload ---------- */
+const unloadable = await scenario('real', 'zh-CN')
+check('service exists before unload', unloadable.ctx.get('vendorQuota') !== undefined)
+unloadable.ctx.dispose()
+check('unloading withdraws the vendorQuota service', unloadable.ctx.get('vendorQuota') === undefined, String(typeof unloadable.ctx.get('vendorQuota')))
+
+/* ---------- a connector that never answers ----------
+ * Regression: an unbounded read left the round pending forever, so inflight was
+ * never cleared, Refresh stayed disabled, and every later read joined the dead
+ * promise. The first round must now settle as a failure, and the next round must
+ * read again and succeed.
+ */
+const hung = await scenario('hang-first', 'zh-CN')
+console.log('rendered hung  :', hung.text)
+check('a hung connector fails the round instead of hanging it', hung.text.includes('个厂商读取失败'), hung.text)
+check('the hung request is aborted', hung.aborted.length === 1, JSON.stringify(hung.aborted))
+
+// The button must come from the CURRENT mount: hooks are keyed by component
+// identity, and the reopened mount owns the live hook slots.
+const refresh = find(hung.reopenedTree, node => node?.props?.className === 'dsh-vq-refresh')
+check('the refresh button is on screen', refresh !== undefined)
+if (refresh !== undefined) {
+  check('refresh is not stuck disabled after a hung round', refresh.props.disabled === false, String(refresh.props.disabled))
+  // The button bumps the round counter on the mounted component, so the effect runs
+  // again — exactly what a user clicking Refresh does.
+  refresh.props.onClick()
+  const recovered = await settle({ type: hung.entryComponent, props: {} })
+  const flatRecovered = text(recovered).replace(/\s+/gu, ' ').trim()
+  console.log('rendered retry :', flatRecovered)
+  check('the next round reads the endpoints again', hung.fetchedList.length > 7, String(hung.fetchedList.length))
+  check('a retry after a timeout shows the numbers', flatRecovered.includes('29,158.36') && !flatRecovered.includes('读取失败'), flatRecovered)
 }
 
 const empty = await scenario('empty', 'zh-CN')
