@@ -44,9 +44,65 @@ window.__ModuleLoader__.load({
       return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
     }
 
+    /* ---------- bounded reads ----------
+     * Every source gets its own deadline. One connector that never answers must not
+     * own the whole round: without this its promise stays pending forever, the round
+     * never settles, inflight is never cleared, and every later read (Refresh
+     * included) joins that same dead promise.
+     */
+    /** Per-source ceiling; a source that has not answered by then counts as failed. */
+    const READ_TIMEOUT_MS = 8000;
+    /** Upper bound on the timer so an absurd value can never overflow. */
+    const MAX_TIMER_MS = 2147483647;
+
+    /** One request-scoped abort controller, or undefined where the runtime has none. */
+    function newController() {
+      try {
+        if (typeof AbortController === 'function') return new AbortController();
+      } catch { /* an older runtime: the timer alone still bounds the round */ }
+      return undefined;
+    }
+
+    /**
+     * Run one reader under a deadline. read(signal) may use the signal to cancel its
+     * own request; a reader that ignores it still loses the race, so the round
+     * settles either way.
+     */
+    function withTimeout(read, controller) {
+      const signal = controller === undefined ? undefined : controller.signal;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          // Cancel the request itself (abort lives on the controller, not the signal);
+          // a reader that ignores the signal still loses the race below.
+          try {
+            if (controller !== undefined) controller.abort();
+          } catch { /* an abort that throws still ends the race */ }
+          reject(new Error('timeout after ' + READ_TIMEOUT_MS + 'ms'));
+        }, Math.min(READ_TIMEOUT_MS, MAX_TIMER_MS));
+        Promise.resolve()
+          .then(() => read(signal))
+          .then(value => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+          }, error => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+          });
+      });
+    }
+
     /** Same-origin JSON read; a non-2xx answer makes that vendor a reported failure. */
-    async function getJson(url) {
-      const response = await fetch(url, { headers: { accept: 'application/json' } });
+    async function getJson(url, signal) {
+      const response = await fetch(url, signal === undefined
+        ? { headers: { accept: 'application/json' } }
+        : { headers: { accept: 'application/json' }, signal });
       if (!response.ok) throw new Error('HTTP ' + response.status);
       return await response.json();
     }
@@ -54,16 +110,16 @@ window.__ModuleLoader__.load({
     /* ---- read shapes shared by the built-in adapters ---- */
 
     /** Trae's pool report; a signed-out or absent connector answers without a pool. */
-    async function poolOf(url) {
-      const body = await getJson(url);
+    async function poolOf(url, signal) {
+      const body = await getJson(url, signal);
       const accounts = body?.pool?.accounts;
       if (!Array.isArray(accounts)) return [];
       return accounts.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
     }
 
-    /** CodeArts keeps its per-account balances under `creditsByAccount[].credits`. */
-    async function codeartsOf() {
-      const body = await getJson('/api/codearts/status');
+    /** CodeArts keeps its per-account balances under creditsByAccount[].credits. */
+    async function codeartsOf(signal) {
+      const body = await getJson('/api/codearts/status', signal);
       const rows = Array.isArray(body?.creditsByAccount) ? body.creditsByAccount : [];
       return rows.map(row => {
         const total = row?.credits?.credits?.total;
@@ -72,34 +128,34 @@ window.__ModuleLoader__.load({
     }
 
     /** WorkBuddy's account-credits report: { accounts: [{ credits, expiringSoon }] }. */
-    async function accountCreditsOf(url) {
-      const body = await getJson(url);
+    async function accountCreditsOf(url, signal) {
+      const body = await getJson(url, signal);
       const rows = Array.isArray(body?.accounts) ? body.accounts : [];
       return rows.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
     }
 
     /** Qoder answers a bare array of per-account rows. */
-    async function arrayCreditsOf(url) {
-      const body = await getJson(url);
+    async function arrayCreditsOf(url, signal) {
+      const body = await getJson(url, signal);
       const rows = Array.isArray(body) ? body : Array.isArray(body?.accounts) ? body.accounts : [];
       return rows.map(row => ({ credits: num(row?.credits), expiring: num(row?.expiringSoon) }));
     }
 
     /** Built-in adapters for the connectors this panel understands out of the box. */
     const BUILT_INS = [
-      { id: 'trae-cn', label: 'Trae', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=cn&detail=fast') },
-      { id: 'trae-ai', label: 'Trae Global', read: () => poolOf('/plugins/dsh-connect-trae/usage?region=ai&detail=fast') },
+      { id: 'trae-cn', label: 'Trae', read: signal => poolOf('/plugins/dsh-connect-trae/usage?region=cn&detail=fast', signal) },
+      { id: 'trae-ai', label: 'Trae Global', read: signal => poolOf('/plugins/dsh-connect-trae/usage?region=ai&detail=fast', signal) },
       { id: 'codearts', label: 'CodeArts', read: codeartsOf },
-      { id: 'workbuddy-cn', label: 'WorkBuddy', read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=cn') },
-      { id: 'workbuddy-global', label: 'WorkBuddy Global', read: () => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=global') },
-      { id: 'qoder-global', label: 'Qoder', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=global') },
-      { id: 'qoder-cn', label: 'Qoder CN', read: () => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=cn') },
+      { id: 'workbuddy-cn', label: 'WorkBuddy', read: signal => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=cn', signal) },
+      { id: 'workbuddy-global', label: 'WorkBuddy Global', read: signal => accountCreditsOf('/plugins/dsh-connect-workbuddy/account-credits?region=global', signal) },
+      { id: 'qoder-global', label: 'Qoder', read: signal => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=global', signal) },
+      { id: 'qoder-cn', label: 'Qoder CN', read: signal => arrayCreditsOf('/plugins/dsh-connect-qoder/account-credits?region=cn', signal) },
     ];
 
     /**
-     * Add one source. Shape: { id, label, read() }; reusing an id replaces the
-     * entry, so a connector can re-register after sign-in. Invalid entries are
-     * ignored rather than thrown, so a bad registration never breaks the panel.
+     * Add one source. Shape: { id, label, read(signal?) }; reusing an id replaces the
+     * entry, so a connector can re-register after sign-in. Invalid entries are ignored
+     * rather than thrown, so a bad registration never breaks the panel.
      * @returns an unregister function.
      */
     function addSource(entry) {
@@ -124,10 +180,13 @@ window.__ModuleLoader__.load({
     for (const entry of BUILT_INS) addSource(entry);
 
     /* ---------- the open registration service ----------
-     * ctx.vendorQuota is the service other plugins register credit sources
-     * through. Rounds read whatever the registry holds when they start, so a
-     * registration made after activation joins the next refresh (menu open past
-     * the cache TTL, the 45s tick, or the Refresh button).
+     * ctx.vendorQuota is the service other plugins register credit sources through.
+     * It is a real cordis service: apply() calls ctx.provide('vendorQuota', api), so
+     * a consumer declares inject: ['vendorQuota'] and the registration disappears
+     * with this plugin's fiber.
+     * Rounds read whatever the registry holds when they start, so a registration made
+     * after activation joins the next refresh (menu open past the cache TTL, the 45s
+     * tick, or the Refresh button).
      */
     const vendorQuotaApi = {
       /** Register one credit source; returns an unregister function. */
@@ -240,7 +299,8 @@ window.__ModuleLoader__.load({
     /**
      * One read round over every registered source. Concurrent callers join the round
      * already in flight, so warming the cache at activation and opening the menu a
-     * moment later costs one set of requests instead of two.
+     * moment later costs one set of requests instead of two. Every source is bounded
+     * by READ_TIMEOUT_MS, so the round always settles and inflight is always cleared.
      */
     function readAll() {
       if (inflight !== undefined) return inflight;
@@ -252,7 +312,8 @@ window.__ModuleLoader__.load({
         return next;
       };
       inflight = Promise.allSettled(sources.map(async source => {
-        const summary = summarize(await source.read());
+        const controller = newController();
+        const summary = summarize(await withTimeout(source.read, controller));
         return { id: source.id, name: source.label, summary };
       })).then(results => {
         const rows = [];
@@ -290,8 +351,9 @@ window.__ModuleLoader__.load({
     /**
      * The readout itself. It paints whatever the shared snapshot already holds — with
      * no loading line in front of the user — and re-reads behind it: on mount only when
-     * the snapshot has gone stale, on Refresh, and every 45 seconds while the page is
-     * visible.
+     * the snapshot has gone stale, on Refresh, and every 45 seconds while this entry is
+     * mounted and the page is visible. The host unmounts the entry when the menu closes,
+     * so the tick only runs while the menu is open.
      */
     function VendorQuota(props) {
       const copy = languageOf(props.ctx) === 'zh' ? ZH : EN;
@@ -363,6 +425,8 @@ window.__ModuleLoader__.load({
     }
 
     return {
+      // The service is provided from this plugin's own fiber, so the slot work below
+      // relies on the same context instead of publishing through a second plugin.
       inject: ['slots'],
       apply(ctx) {
         // Dictionaries belong to the locale service; without it, the copy above is
@@ -373,31 +437,13 @@ window.__ModuleLoader__.load({
           return locale.register(NS, { zh: ZH, en: EN });
         }, 'dsh-vendor-quota: dictionaries');
 
-        // The open registration face. Preferred route: a real cordis Service under
-        // ctx.vendorQuota, so other plugins reach it the standard way. Where the
-        // cordis Service base is not requireable (offline harness, unusual host),
-        // fall back to exposing the same api object directly on the context.
-        ctx.effect(() => {
-          try {
-            const { Service } = require('@deepseek-ai/cordis');
-            class VendorQuotaService extends Service {
-              constructor(context) {
-                super(context, 'vendorQuota');
-              }
-              register(entry) {
-                return addSource(entry);
-              }
-              list() {
-                return [...registry.keys()];
-              }
-            }
-            ctx.plugin(new VendorQuotaService(ctx));
-            return () => {};
-          } catch {
-            ctx.vendorQuota = vendorQuotaApi;
-            return () => { delete ctx.vendorQuota; };
-          }
-        }, 'dsh-vendor-quota: registration service');
+        // The open registration face: a real cordis service under ctx.vendorQuota, so
+        // another plugin reaches it the standard way — inject: ['vendorQuota'], then
+        // ctx.vendorQuota.register({ id, label, read }). ctx.provide is the documented
+        // service registration and the effect undoes it on unload, so no stale property
+        // is left behind. A plugin registration takes a class, a function or an
+        // { apply } object — never an instance, which is what this used to pass.
+        ctx.effect(() => ctx.provide('vendorQuota', vendorQuotaApi), 'dsh-vendor-quota: registration service');
 
         // Warm the readout at activation. The menu mounts this entry fresh on every
         // open and a cold round takes seconds, so the first numbers are fetched here
