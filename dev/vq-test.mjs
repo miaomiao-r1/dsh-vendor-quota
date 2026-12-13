@@ -206,9 +206,13 @@ function makeCtx(lang, registrations) {
 
 /* ---------- one scenario ---------- */
 /**
- * mode: real | empty | hostile | hang-first
+ * mode: real | empty | hostile | hang-first | not-installed | stale
  * hang-first: the first CodeArts request never answers (until aborted), every later
  * request answers normally — the regression case for an unbounded read.
+ * not-installed: the Trae connector is absent, so the host answers 404 for its two
+ * endpoints — those vendors must vanish silently, not be reported as failures.
+ * stale: CodeArts answers once and then fails — the row must keep the last figure it
+ * really read, dimmed, with the time that figure belongs to.
  */
 async function scenario(mode, lang) {
   const registrations = []
@@ -220,6 +224,18 @@ async function scenario(mode, lang) {
   const fetchStub = (url, options) => {
     fetched.push(url)
     const signal = options?.signal
+    // A connector that is not installed: the host has no route for its endpoints.
+    if (mode === 'not-installed' && url.startsWith('/plugins/dsh-connect-trae/')) {
+      return Promise.resolve({ ok: false, status: 404, json: async () => null })
+    }
+    // A connector that is installed but has no usable session.
+    if (mode === 'signed-out-401' && url.startsWith('/plugins/dsh-connect-qoder/')) {
+      return Promise.resolve({ ok: false, status: 401, json: async () => null })
+    }
+    // A connector that worked and then broke: only the first CodeArts read succeeds.
+    if (mode === 'stale' && url === '/api/codearts/status' && codeartsCalls++ > 0) {
+      return Promise.resolve({ ok: false, status: 500, json: async () => null })
+    }
     if (mode === 'hang-first' && url === '/api/codearts/status' && codeartsCalls++ === 0) {
       return new Promise((resolve, reject) => {
         const onAbort = () => { aborted.push(url); reject(new Error('aborted')) }
@@ -380,7 +396,7 @@ check('unloading withdraws the vendorQuota service', unloadable.ctx.get('vendorQ
  */
 const hung = await scenario('hang-first', 'zh-CN')
 console.log('rendered hung  :', hung.text)
-check('a hung connector fails the round instead of hanging it', hung.text.includes('个厂商读取失败'), hung.text)
+check('a hung connector fails the round instead of hanging it', hung.text.includes('读取失败：CodeArts'), hung.text)
 check('the hung request is aborted', hung.aborted.length === 1, JSON.stringify(hung.aborted))
 
 // The button must come from the CURRENT mount: hooks are keyed by component
@@ -398,6 +414,57 @@ if (refresh !== undefined) {
   check('the next round reads the endpoints again', hung.fetchedList.length > 7, String(hung.fetchedList.length))
   check('a retry after a timeout shows the numbers', flatRecovered.includes('29,158.36') && !flatRecovered.includes('读取失败'), flatRecovered)
 }
+
+/* ---------- a connector that is not installed ----------
+ * Regression: every non-2xx used to be one flat failure, so a user with a single
+ * connector installed saw "6 个厂商读取失败" for the six they never had. A 404 is the
+ * host saying the route does not exist, so the vendor is absent — no row, no count.
+ */
+const absent = await scenario('not-installed', 'zh-CN')
+console.log('rendered absent:', absent.text)
+check('an uninstalled connector is not reported as a failure', !absent.text.includes('读取失败'), absent.text)
+check('the installed vendors still render', absent.text.includes('29,158.36'), absent.text)
+check('the uninstalled vendors have no row', !absent.text.includes('Trae'), absent.text)
+check('the 404 answers are not retried', absent.fetchedList.filter(url => url.startsWith('/plugins/dsh-connect-trae/')).length === 2,
+  JSON.stringify(absent.fetchedList))
+
+/* ---------- a figure that was really read, then could not be re-read ----------
+ * Regression: one failed round erased the vendor even though its last figure was
+ * perfectly good. The row now keeps that figure, dimmed, and says when it was read.
+ */
+const stale = await scenario('stale', 'zh-CN')
+console.log('rendered stale0:', stale.text)
+check('the first round reads the figure normally', stale.text.includes('29,158.36'), stale.text)
+
+// A fresh snapshot is not re-read on its own, so the second round is a Refresh click —
+// the same path a user takes when they want the numbers now.
+const staleRefresh = find(stale.reopenedTree, node => node?.props?.className === 'dsh-vq-refresh')
+check('the refresh button is on screen for the stale case', staleRefresh !== undefined)
+let staleFlat = stale.text
+let staleRow
+if (staleRefresh !== undefined) {
+  staleRefresh.props.onClick()
+  const staleTree = await settle({ type: stale.entryComponent, props: {} })
+  staleFlat = text(staleTree).replace(/\s+/gu, ' ').trim()
+  console.log('rendered stale1 :', staleFlat)
+  staleRow = find(staleTree, node => typeof node?.props?.className === 'string'
+    && node.props.className.includes('dsh-vq-row-stale'))
+}
+check('a failed re-read keeps the last good figure', staleFlat.includes('29,158.36'), staleFlat)
+check('the kept figure is marked stale', staleRow !== undefined)
+check('the stale row says when it was read', /最后读取于 \d{2}:\d{2}/u.test(String(staleRow?.props?.title)),
+  JSON.stringify(staleRow?.props?.title))
+check('a kept figure is not counted as a failure', !staleFlat.includes('读取失败'), staleFlat)
+
+/* ---------- a connector that is installed but signed out ----------
+ * A 401/403 is not "not installed" and not a server fault: the vendor has a session
+ * that is unusable, which the user fixes by signing in, so it gets its own line.
+ */
+const signedOut = await scenario('signed-out-401', 'zh-CN')
+console.log('rendered 401   :', signedOut.text)
+check('a signed-out connector is named, not counted as a failure',
+  signedOut.text.includes('未登录：Qoder、Qoder CN'), signedOut.text)
+check('a signed-out connector is not a read failure', !signedOut.text.includes('读取失败'), signedOut.text)
 
 const empty = await scenario('empty', 'zh-CN')
 console.log('rendered empty :', JSON.stringify(empty.text))

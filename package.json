@@ -46,9 +46,9 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node dev/vq-test.mjs",
-    "test:cordis": "node dev/cordis-check.mjs",
-    "test:all": "node dev/vq-test.mjs && node dev/cordis-check.mjs"
+    "test": "node dev/vq-test.mjs && node dev/cordis-check.mjs",
+    "test:offline": "node dev/vq-test.mjs",
+    "test:cordis": "node dev/cordis-check.mjs"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0"
