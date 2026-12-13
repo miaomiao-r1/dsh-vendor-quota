@@ -37,7 +37,18 @@ export default {
 }
 ```
 
-The effect returns the unregister function, so disabling or unloading your plugin removes its row — no cleanup code of your own. A `read()` rejection (or one that has not answered within 8 seconds) marks that source as failed and the footer counts it; rows without a readable `credits` count as accounts but contribute nothing to the total. Registrations made after activation join the next refresh (menu open past the 30 s threshold, the 45 s tick, or the Refresh button).
+The effect returns the unregister function, so disabling or unloading your plugin removes its row — no cleanup code of your own. Rows without a readable `credits` count as accounts but contribute nothing to the total. Registrations made after activation join the next refresh (menu open past the 30 s threshold, the 45 s tick, or the Refresh button).
+
+What a rejection means depends on the status your `read()` surfaces (the error's `status` field, as the built-in adapters do):
+
+| Outcome | Panel |
+| --- | --- |
+| Resolves | The row appears with the summed figure |
+| Rejects with `status: 404` | Treated as "connector not installed": no row, no error |
+| Rejects with `status: 401` / `403` | Listed under "signed out", with the vendor named |
+| Rejects otherwise, or takes over 8 s | Retried once inside the same 8 s budget, then named in the failure line |
+
+A source that was read successfully before keeps its last figure when a later read fails: the row stays on screen, dimmed, and its tooltip says when that figure was read. Only a vendor that has never been read is counted as a failure.
 
 ### Not covered
 

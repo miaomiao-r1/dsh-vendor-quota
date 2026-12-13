@@ -21,6 +21,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never cleared, the Refresh button stayed disabled, and every later read joined
   the dead promise. A timed-out source is now aborted and counted as failed, and
   the next round reads again.
+- Failures are classified instead of collapsed into one count. A `404` from a
+  connector's endpoint means that connector is not installed, so its vendor is
+  silently absent — previously a user with one connector installed saw
+  "6 个厂商读取失败" for the six they never had. A `401`/`403` is reported
+  separately as signed out. Only server, network and timeout faults count as read
+  failures, and the footer now names the vendors instead of giving a number.
+- `getJson` sends `cache: 'no-store'` and `credentials: 'same-origin'`
+  explicitly, so Refresh can never paint a cached balance and the same-origin-only
+  promise in the README is visible in the code.
+- The single retry now runs inside the same 8 s deadline as the first attempt, so
+  a failing source cannot take twice as long as a hung one, and a 4xx is never
+  retried.
+- `summarize` sums `credits` and `expiring` independently: an account that
+  reports an expiry but no balance no longer loses its expiring figure. Both sums
+  are rounded to two decimals at the source, so a stored snapshot cannot drift.
+- A stored snapshot is validated on restore: rows need a string `id` and a
+  plausible non-negative `credits`, a timestamp in the future is clamped, and a
+  snapshot older than 24 hours is discarded instead of painted.
+- Disabling the plugin now clears the module-scope state (snapshot, last-good
+  rows, registry) so a re-enable starts from the built-in sources.
+- A tab returning from the background re-reads immediately when its snapshot has
+  aged past the TTL, instead of waiting for the next 45 s tick.
+- A dimmed row now says when its figure was read, so a kept value is honest.
 
 ### Changed
 
