@@ -14,7 +14,9 @@ window.__ModuleLoader__.load({
       refresh: '刷新',
       loading: '读取额度…',
       error: '额度读取失败',
-      failed: '{n} 个厂商读取失败',
+      failed: '读取失败：{names}',
+      signedOut: '未登录：{names}',
+      staleSince: '最后读取于 {time}',
     };
     const EN = {
       title: 'Vendor credits',
@@ -23,7 +25,9 @@ window.__ModuleLoader__.load({
       refresh: 'Refresh',
       loading: 'Reading credits…',
       error: 'Credits unavailable',
-      failed: '{n} vendors failed',
+      failed: 'Read failed: {names}',
+      signedOut: 'Signed out: {names}',
+      staleSince: 'Last read at {time}',
     };
 
     /* ---------- the source registry ----------
@@ -42,6 +46,42 @@ window.__ModuleLoader__.load({
     /** Coerce a wire number, treating anything else as an absent balance. */
     function num(value) {
       return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    }
+
+    /** Two decimals at most, so a sum of two-decimal figures never shows a float tail. */
+    function round2(value) {
+      return Math.round(value * 100) / 100;
+    }
+
+    /** Keep only the strings of a stored list; anything else is dropped. */
+    function stringList(value) {
+      return Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
+    }
+
+    /** Wall-clock HH:mm for the last successful read; the panel never shows a date. */
+    function formatTime(value) {
+      const at = num(value);
+      if (at === undefined) return '—';
+      const date = new Date(at);
+      const pad = part => String(part).padStart(2, '0');
+      return pad(date.getHours()) + ':' + pad(date.getMinutes());
+    }
+
+    /* ---------- what a failed read means ----------
+     * A 404 is the host saying "no such endpoint": that connector is not installed, so
+     * its vendor is simply absent and must never be reported as a failure. A 401/403 is
+     * a connector that exists but has no usable session — a different message from a
+     * server, network or timeout fault.
+     */
+    const ABSENT = 'absent';
+    const SIGNED_OUT = 'signed-out';
+    const BROKEN = 'broken';
+
+    function failureKindOf(error) {
+      const status = typeof error?.status === 'number' ? error.status : undefined;
+      if (status === 404) return ABSENT;
+      if (status === 401 || status === 403) return SIGNED_OUT;
+      return BROKEN;
     }
 
     /* ---------- bounded reads ----------
@@ -98,12 +138,25 @@ window.__ModuleLoader__.load({
       });
     }
 
-    /** Same-origin JSON read; a non-2xx answer makes that vendor a reported failure. */
+    /**
+     * Same-origin JSON read. The options are spelled out rather than inherited from
+     * the fetch defaults: the panel reads local connector endpoints only, and a
+     * balance must never come out of the HTTP cache when Refresh is pressed. A non-2xx
+     * answer throws an error carrying its status, which is what lets the round tell
+     * "not installed" from "signed out" from a real fault.
+     */
     async function getJson(url, signal) {
-      const response = await fetch(url, signal === undefined
-        ? { headers: { accept: 'application/json' } }
-        : { headers: { accept: 'application/json' }, signal });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!response.ok) {
+        const error = new Error('HTTP ' + response.status);
+        error.status = response.status;
+        throw error;
+      }
       return await response.json();
     }
 
@@ -205,14 +258,29 @@ window.__ModuleLoader__.load({
       let credits = 0;
       let expiring = 0;
       let read = 0;
+      let expiringRead = 0;
       for (const row of rows) {
-        if (row?.credits === undefined) continue;
-        read += 1;
-        credits += row.credits;
-        if (row.expiring !== undefined) expiring += row.expiring;
+        // The two figures are summed independently: an account that reports when its
+        // credits expire but not how many are left still contributes to the expiring
+        // total instead of being dropped whole.
+        if (row?.credits !== undefined) {
+          read += 1;
+          credits += row.credits;
+        }
+        if (row?.expiring !== undefined) {
+          expiringRead += 1;
+          expiring += row.expiring;
+        }
       }
       if (read === 0) return undefined;
-      return { credits, expiring, accounts: rows.length, read };
+      // Round the sums, not just their presentation: the snapshot is what gets stored
+      // and compared, and repeated two-decimal additions drift otherwise.
+      return {
+        credits: round2(credits),
+        expiring: expiringRead === 0 ? 0 : round2(expiring),
+        accounts: rows.length,
+        read,
+      };
     }
 
     /** One readable amount: at most two decimals, thousands grouped, no trailing zeros. */
@@ -252,6 +320,7 @@ window.__ModuleLoader__.load({
 .dsh-vq-refresh:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
 .dsh-vq-refresh:disabled{opacity:.5;cursor:default}
 .dsh-vq-row{display:flex;align-items:baseline;gap:8px;min-width:0;padding:1px}
+.dsh-vq-row-stale{opacity:.6}
 .dsh-vq-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
 .dsh-vq-count{flex:0 0 auto;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .dsh-vq-expiring{flex:0 0 auto;font-size:10px;line-height:14px;color:var(--dsw-alias-state-warn-primary);font-variant-numeric:tabular-nums}
@@ -270,7 +339,16 @@ window.__ModuleLoader__.load({
     const CACHE_KEY = 'dsh-vendor-quota:snapshot';
     /** A snapshot younger than this paints without touching the network at all. */
     const CACHE_TTL = 30000;
+    /** A stored snapshot older than this is ignored, so a stale figure cannot survive a day. */
+    const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+    /** Anything above this is not a balance; a stored one is treated as hand-edited. */
+    const MAX_PLAUSIBLE_CREDITS = 1e12;
     let snapshot;
+    /**
+     * Last successfully-read row per source id. A single failed round keeps this figure
+     * instead of erasing the vendor, so one connector hiccup never reads as "unknown".
+     */
+    let lastGood = new Map();
     /** The round already running, shared by a prefetch and a menu opening behind it. */
     let inflight;
 
@@ -281,9 +359,33 @@ window.__ModuleLoader__.load({
         if (typeof raw !== 'string') return undefined;
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed?.rows)) return undefined;
-        const rows = parsed.rows.filter(row => typeof row?.name === 'string' && num(row?.credits) !== undefined);
+        const rows = parsed.rows.filter(row => typeof row?.name === 'string'
+          && typeof row?.id === 'string'
+          && num(row?.credits) !== undefined
+          && row.credits >= 0
+          && row.credits <= MAX_PLAUSIBLE_CREDITS);
         if (rows.length === 0) return undefined;
-        return { rows, failed: num(parsed.failed) ?? 0, at: num(parsed.at) ?? 0 };
+        // A stored timestamp in the future (clock change, hand-edited storage) would
+        // make the snapshot look fresh forever, so it is clamped; anything older than a
+        // day is not worth painting and is dropped so the panel reads afresh.
+        const now = Date.now();
+        const at = Math.min(num(parsed.at) ?? 0, now);
+        if (now - at > SNAPSHOT_MAX_AGE_MS) return undefined;
+        // Rows stored before per-row timestamps existed fall back to the round's own
+        // time, so a dimmed figure always has something truthful to show.
+        for (const row of rows) {
+          if (num(row.at) === undefined) row.at = at;
+          // A reloaded page keeps the same "already read once" knowledge, so the first
+          // failing round after a reload dims the row instead of erasing it.
+          lastGood.set(row.id, row);
+        }
+        return {
+          rows,
+          failed: num(parsed.failed) ?? 0,
+          failedNames: stringList(parsed.failedNames),
+          signedOut: stringList(parsed.signedOut),
+          at,
+        };
       } catch {
         return undefined;
       }
@@ -311,22 +413,64 @@ window.__ModuleLoader__.load({
         if (error !== undefined) throw error;
         return next;
       };
-      inflight = Promise.allSettled(sources.map(async source => {
+      /**
+       * One source, one deadline. The retry runs inside the same deadline, so a source
+       * that fails twice cannot take twice as long as a hung one, and a 4xx is never
+       * retried — the connector answered, and asking again gives the same answer.
+       */
+      const readSource = async source => {
         const controller = newController();
-        const summary = summarize(await withTimeout(source.read, controller));
+        return await withTimeout(async signal => {
+          try {
+            return await source.read(signal);
+          } catch (error) {
+            if (failureKindOf(error) !== BROKEN) throw error;
+            return await source.read(signal);
+          }
+        }, controller);
+      };
+      inflight = Promise.allSettled(sources.map(async source => {
+        const summary = summarize(await readSource(source));
         return { id: source.id, name: source.label, summary };
       })).then(results => {
         const rows = [];
+        const signedOut = [];
+        const failedNames = [];
         let failed = 0;
-        results.forEach(result => {
+        results.forEach((result, index) => {
+          const source = sources[index];
           if (result.status === 'rejected') {
+            const kind = failureKindOf(result.reason);
+            // Not installed: the vendor is simply absent, never a reported failure.
+            if (kind === ABSENT) return;
+            if (kind === SIGNED_OUT) {
+              lastGood.delete(source.id);
+              signedOut.push(source.label);
+              return;
+            }
+            const previous = lastGood.get(source.id);
+            if (previous !== undefined) {
+              // Read before: keep the last figure instead of dropping the row or counting a
+              // failure, and let the next round refresh it.
+              rows.push({ ...previous, stale: true });
+              return;
+            }
             failed += 1;
+            failedNames.push(source.label);
             return;
           }
-          if (result.value.summary !== undefined) rows.push({ id: result.value.id, name: result.value.name, ...result.value.summary });
+          const { id, name, summary } = result.value;
+          if (summary === undefined) {
+            // Signed out / no accounts is a real absence, not a failure: drop the stale copy.
+            lastGood.delete(id);
+            return;
+          }
+          const row = { id, name, ...summary, at: Date.now() };
+          lastGood.set(id, row);
+          rows.push(row);
         });
         rows.sort((a, b) => b.credits - a.credits);
-        snapshot = { rows, failed, at: Date.now() };
+        snapshot = { rows, failed, failedNames, signedOut, at: Date.now() };
         lastRoundGeneration = roundGeneration;
         remember(snapshot);
         return snapshot;
@@ -337,8 +481,14 @@ window.__ModuleLoader__.load({
     /** First paint: the warm snapshot when there is one, otherwise the loading line. */
     function seedState() {
       if (snapshot === undefined) snapshot = restore();
-      if (snapshot === undefined) return { status: 'loading', rows: [], failed: 0 };
-      return { status: 'ready', rows: snapshot.rows, failed: snapshot.failed };
+      if (snapshot === undefined) return { status: 'loading', rows: [], failed: 0, failedNames: [], signedOut: [] };
+      return {
+        status: 'ready',
+        rows: snapshot.rows,
+        failed: snapshot.failed,
+        failedNames: stringList(snapshot.failedNames),
+        signedOut: stringList(snapshot.signedOut),
+      };
     }
 
     /** The snapshot is stale when it aged past the TTL or the registry changed since its round. */
@@ -372,7 +522,13 @@ window.__ModuleLoader__.load({
         readAll().then(next => {
           if (!live) return;
           setBusy(false);
-          setState({ status: 'ready', rows: next.rows, failed: next.failed });
+          setState({
+            status: 'ready',
+            rows: next.rows,
+            failed: next.failed,
+            failedNames: stringList(next.failedNames),
+            signedOut: stringList(next.signedOut),
+          });
         }, () => {
           if (!live) return;
           setBusy(false);
@@ -386,6 +542,23 @@ window.__ModuleLoader__.load({
           setRound(value => value + 1);
         }, 45000);
         return () => { clearInterval(timer); };
+      }, []);
+
+      // A tab that spent a while in the background is not refreshed by the tick, which
+      // skips while hidden. Coming back to it is the moment the figures are most likely
+      // out of date, so an aged snapshot is re-read immediately instead of on the next
+      // 45 s tick.
+      React.useEffect(() => {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+          return () => {};
+        }
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible' && snapshotIsStale()) {
+            setRound(value => value + 1);
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => { document.removeEventListener('visibilitychange', onVisibility); };
       }, []);
 
       const { rows } = state;
@@ -408,15 +581,27 @@ window.__ModuleLoader__.load({
           }, copy.refresh)),
         rows.length === 0
           ? h('div', { className: 'dsh-vq-note dsh-vq-note-error' }, copy.error)
-          : rows.map(row => h('div', { className: 'dsh-vq-row', key: row.id ?? row.name },
-            h('span', { className: 'dsh-vq-name', title: row.name }, row.name),
-            h('span', { className: 'dsh-vq-count' },
-              fill(copy.accounts, { n: row.read === row.accounts ? row.accounts : row.read + '/' + row.accounts })),
-            row.expiring > 0
-              ? h('span', { className: 'dsh-vq-expiring' }, fill(copy.expiring, { n: formatCredits(row.expiring) }))
-              : null,
-            h('span', { className: 'dsh-vq-amount' }, formatCredits(row.credits)))),
-        state.failed > 0 ? h('div', { className: 'dsh-vq-note' }, fill(copy.failed, { n: state.failed })) : null);
+          : rows.map(row => h('div', {
+            className: row.stale ? 'dsh-vq-row dsh-vq-row-stale' : 'dsh-vq-row',
+            key: row.id ?? row.name,
+            // A dimmed figure is only honest if the user can see how old it is.
+            title: row.stale ? fill(copy.staleSince, { time: formatTime(row.at) }) : row.name,
+          },
+          h('span', { className: 'dsh-vq-name', title: row.name }, row.name),
+          h('span', { className: 'dsh-vq-count' },
+            fill(copy.accounts, { n: row.read === row.accounts ? row.accounts : row.read + '/' + row.accounts })),
+          row.expiring > 0
+            ? h('span', { className: 'dsh-vq-expiring' }, fill(copy.expiring, { n: formatCredits(row.expiring) }))
+            : null,
+          h('span', { className: 'dsh-vq-amount' }, formatCredits(row.credits)))),
+        // Failures name their vendors: "3 vendors failed" never told anyone which
+        // connector to go and look at.
+        state.failed > 0
+          ? h('div', { className: 'dsh-vq-note dsh-vq-note-error' }, fill(copy.failed, { names: state.failedNames.join('、') }))
+          : null,
+        state.signedOut !== undefined && state.signedOut.length > 0
+          ? h('div', { className: 'dsh-vq-note' }, fill(copy.signedOut, { names: state.signedOut.join('、') }))
+          : null);
     }
 
     /** One panel per plugin lifetime; the ctx stays reachable for locale and theme lookups. */
@@ -447,10 +632,19 @@ window.__ModuleLoader__.load({
 
         // Warm the readout at activation. The menu mounts this entry fresh on every
         // open and a cold round takes seconds, so the first numbers are fetched here
-        // rather than in front of the user.
+        // rather than in front of the user. Disabling the plugin drops the module-scope
+        // state with it: a re-enable must start from the built-in sources and no
+        // remembered figures, not from whatever the previous activation left behind.
         ctx.effect(() => {
           readAll().catch(() => {});
-          return () => {};
+          return () => {
+            registry.clear();
+            for (const entry of BUILT_INS) addSource(entry);
+            lastGood = new Map();
+            snapshot = undefined;
+            inflight = undefined;
+            lastRoundGeneration = -1;
+          };
         }, 'dsh-vendor-quota: prefetch');
 
         // Stylesheet inserted once for the document and removed with this client run.
