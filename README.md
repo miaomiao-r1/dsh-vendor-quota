@@ -19,22 +19,36 @@ Every data source is one entry in a declarative registry (`{ id, label, read() }
 
 ### Adding your own source (for plugin authors)
 
-In your plugin's client half:
+`ctx.vendorQuota` is a cordis service, so a plugin that uses it declares the dependency and gets the registration undone with its own lifecycle:
 
 ```js
-// ctx.vendorQuota — provided by dsh-vendor-quota
-const off = ctx.vendorQuota.register({
-  id: 'my-vendor',            // unique; re-registering an id replaces it
-  label: 'My Vendor',         // shown as the row name
-  read: async () => [         // per-account rows
-    { credits: 12.5, expiring: 1.5 },
-    { credits: 3 },
-  ],
-})
-// off() unregisters
+export default {
+  inject: ['vendorQuota'],          // the panel must be loaded first
+  apply(ctx) {
+    ctx.effect(() => ctx.vendorQuota.register({
+      id: 'my-vendor',              // unique; re-registering an id replaces it
+      label: 'My Vendor',           // shown as the row name
+      read: async signal => [       // per-account rows; signal aborts on timeout
+        { credits: 12.5, expiring: 1.5 },
+        { credits: 3 },
+      ],
+    }), 'my-plugin: vendor quota source')
+  },
+}
 ```
 
-A `read()` rejection marks that source as failed (the footer counts it); rows without a readable `credits` count as accounts but contribute nothing to the total. Registrations made after activation join the next refresh (menu open past the 30 s threshold, the 45 s tick, or the Refresh button).
+The effect returns the unregister function, so disabling or unloading your plugin removes its row — no cleanup code of your own. Rows without a readable `credits` count as accounts but contribute nothing to the total. Registrations made after activation join the next refresh (menu open past the 30 s threshold, the 45 s tick, or the Refresh button).
+
+What a rejection means depends on the status your `read()` surfaces (the error's `status` field, as the built-in adapters do):
+
+| Outcome | Panel |
+| --- | --- |
+| Resolves | The row appears with the summed figure |
+| Rejects with `status: 404` | Treated as "connector not installed": no row, no error |
+| Rejects with `status: 401` / `403` | Listed under "signed out", with the vendor named |
+| Rejects otherwise, or takes over 8 s | Retried once inside the same 8 s budget, then named in the failure line |
+
+A source that was read successfully before keeps its last figure when a later read fails: the row stays on screen, dimmed, and its tooltip says when that figure was read. Only a vendor that has never been read is counted as a failure.
 
 ### Not covered
 
@@ -82,7 +96,7 @@ dsh plugin add https://github.com/miaomiao-r1/dsh-vendor-quota
 
 ## Refresh behavior
 
-The plugin reads one round when it loads and keeps it in memory (plus a copy in `localStorage`, so a full page reload starts warm), which usually means the first menu open already has numbers. After that, opening the menu re-reads only when the snapshot is older than 30 seconds, and even then the previous values stay on screen until the new ones land — no "Reading credits…" line in front of the user. **Refresh** in the panel's header rereads immediately, and an automatic read every 45 seconds is skipped while the page is hidden.
+The plugin reads one round when it loads and keeps it in memory (plus a copy in `localStorage`, so a full page reload starts warm), which usually means the first menu open already has numbers. After that, opening the menu re-reads only when the snapshot is older than 30 seconds, and even then the previous values stay on screen until the new ones land — no "Reading credits…" line in front of the user. **Refresh** in the panel's header rereads immediately, and an automatic read every 45 seconds is skipped while the page is hidden. The tick belongs to the panel component, so it only runs while the menu is open and the page is visible; with the menu closed nothing polls.
 
 The host unmounts this slot entry every time the menu closes, so the snapshot lives at module scope rather than in component state; otherwise every open would wait on seven endpoints again. Concurrent reads join one round, so the warm-up at activation and the menu opening behind it cost a single set of requests.
 
@@ -95,7 +109,7 @@ The host unmounts this slot entry every time the menu closes, so the snapshot li
 ## Known limitations
 
 - The panel is one slot entry in the host menu, pinned after the Model and Effort cells. It cannot be placed above them, and it cannot put a figure beside a provider heading: that heading is drawn by the host component and exposes no slot.
-- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. Each read round waits for all vendor requests to settle before updating the rows, so a slow CodeArts response delays the whole round.
+- CodeArts' `/api/codearts/status` answers roughly 13 KB in about a second, slower than the other vendors. Each read round waits for all vendor requests to settle before updating the rows, so a slow CodeArts response delays the whole round — but never past the per-source ceiling: a source that has not answered within 8 seconds is dropped and counted as failed, so one stuck connector cannot freeze the panel.
 - Remaining credits only: no conversion to money and no estimate of how many requests remain.
 - Totals merge across accounts regardless of quarantine or expiry state — any account whose balance the endpoint still reports is counted.
 

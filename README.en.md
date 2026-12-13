@@ -1,5 +1,8 @@
 # Vendor quota summary
 
+> Historical file: the maintained English README is [README.md](README.md), which
+also documents the open `ctx.vendorQuota` registration service.
+
 A read-only credits panel inside the model selector's root menu: one line per vendor showing the sum of every account's remaining credits, how many accounts that total covers, and the credits expiring soon.
 
 ## Where it appears
